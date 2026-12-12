@@ -15,9 +15,9 @@ cMap=spectral(250); %colormap
 %%
 
 % Geometry parameters
-length_cut = 26;
+length_cut = 29;
 length_spacing = 3;
-num_repeat_x = 14;
+num_repeat_x = 15;
 num_repeat_y = 2;
 
 num_nodes_x = 1+(length_spacing+1)*(num_repeat_x+1);
@@ -27,14 +27,10 @@ plateEl = [num_nodes_x-1,num_nodes_y-1];
 plateDim = plateEl;
 
 layerThickness = 3;
-elementType = 'hex8';%'quad4';
-numRefine = 15;
+elementType = 'hex8';
+numRefine = 12;
 
-appliedStretch = 1.25;        % 25% engineering strain
-% sampleWidth = 60;             % mm, loading direction
-% displacementMagnitude = sampleWidth*(appliedStretch-1);  % 18 mm
-
-%Material parameter set
+appliedStretch = 1.25; % 25% engineering strain
 
 %% Material parameters from the second code
 
@@ -71,7 +67,7 @@ runFEBio = true;
 
 % Path names
 defaultFolder = fileparts(fileparts(mfilename('fullpath')));
-baseSavePath = fullfile(fileparts(fileparts(fileparts(mfilename('fullpath')))),'results','mesh-models','elastic','zimmer_elastic');
+baseSavePath = 'C:\Users\G00425456@atu.ie\Downloads\chapter6\elastic\data';
 
 savePath = baseSavePath;
 if ~exist(savePath, 'dir')
@@ -105,16 +101,12 @@ i1 = [];
 for i_s = 1:1:num_repeat_y+1
 
     ii = p + ((i_s-1)*(length_spacing+length_cut));
+    i_add = ii(ii<num_nodes_y);
+    i1 = [i1 i_add];
 
-    if all(ii > 1 & ii < num_nodes_y)
-
-        i_add = ii;
-
+    if ~isempty(i_add)
         i_split_add = [i_add(1)-1 i_add(end)+1];
         i_split1 = [i_split1 i_split_add(i_split_add>0 & i_split_add<num_nodes_y)];
-
-        i1 = [i1 i_add];
-
     end
 
 end
@@ -125,18 +117,22 @@ i2 = [];
 for i_s = 1:1:num_repeat_y+1
 
     ii = p + ((i_s-1)*(length_spacing+length_cut));
+    i_add = ii(ii<=num_nodes_y & ii>0);
 
-    if all(ii > 1 & ii < num_nodes_y)
-
-        i_add = ii;
-
+    if ~isempty(i_add)
         i_split_add = [i_add(1)-1 i_add(end)+1];
         i_split2 = [i_split2 i_split_add(i_split_add>0 & i_split_add<num_nodes_y)];
-
-        i2 = [i2 i_add];
-
     end
 
+    i2 = [i2 i_add];
+
+end
+
+% Save slit-tip coordinates for boundary conditions
+yBCLevels = sort(unique(V(i_split2,2)));
+
+if numel(yBCLevels) ~= 4
+    error('Expected four BC-defining slit-tip Y levels.');
 end
 
 c = 1;
@@ -214,6 +210,15 @@ for q = 1:1:numRefine
     ind = unique(ind);
 end
 
+%% Smooth refined mesh
+Eb = patchBoundary(F,V);
+
+smoothOpt.Method = 'HC';
+smoothOpt.n = 250;
+smoothOpt.RigidConstraints = unique(Eb(:));
+
+V = patchSmooth(F,V,[],smoothOpt);
+
 
 
 cFigure; hold on;
@@ -245,6 +250,12 @@ for i_v = ind(:)'
     end
 end
 
+%% Rotate Zimmer geometry by +90 degrees about Z
+
+V_old = V;
+
+V(:,1) = -V_old(:,2);
+V(:,2) = V_old(:,1);
 %%
 
 cFigure; hold on;
@@ -259,40 +270,50 @@ gdrawnow;
 %%
 
 %% Define element type and boundary conditions
-searchtol=1e-3;
 
-switch elementType
-    case 'quad4'
-        E = F;
-        bcFixList = find(V(:,1)<(min(V(:,1))+searchtol));
-        bcPrescribeList = find(V(:,1)>(max(V(:,1))-searchtol));
+searchtol = 1e-3;
 
-    case 'hex8'
+[E,V] = patchThick(F,V,1,layerThickness,ceil(layerThickness));
+F = element2patch(E);
 
-        [E,V] = patchThick(F,V,1,layerThickness,ceil(layerThickness));
-        F = element2patch(E);
+sampleWidth = max(V(:,2))-min(V(:,2));
+displacementMagnitude = sampleWidth*(appliedStretch-1);
 
-        sampleWidth = max(V(:,1))-min(V(:,1));
-        displacementMagnitude = sampleWidth*(appliedStretch-1);
+% Check initial hexahedral elements
+[elementVolume0,elementValid0] = hexVol(E,V);
 
-        % Check initial hexahedral elements
-        [elementVolume0,elementValid0] = hexVol(E,V);
+fprintf('Invalid initial elements: %d\n',sum(~elementValid0));
+fprintf('Minimum initial element volume: %.6g\n',min(elementVolume0));
 
-        fprintf('Invalid initial elements: %d\n',sum(~elementValid0));
-        fprintf('Minimum initial element volume: %.6g\n',min(elementVolume0));
-
-        if any(~elementValid0)
-            error('The initial mesh contains inverted or invalid hex elements.');
-        end
-
-        % Full left and right boundary surfaces through the thickness
-        bcFixList       = find(V(:,1) < min(V(:,1)) + searchtol);
-        bcPrescribeList = find(V(:,1) > max(V(:,1)) - searchtol);
-
-        % One node only, to prevent free rigid-body motion in y
-        [~,indPin] = min(sum((V(bcFixList,:) - mean(V(bcFixList,:),1)).^2,2));
-        bcPinList = bcFixList(indPin);
+if any(~elementValid0)
+    error('The initial mesh contains inverted or invalid hex elements.');
 end
+
+% Boundary patch coordinates
+xBCLevels = sort(-yBCLevels);
+
+yMin = min(V(:,2));
+yMax = max(V(:,2));
+
+% Two local grip intervals
+logicLeft = V(:,1)>=xBCLevels(1)-searchtol & V(:,1)<=xBCLevels(2)+searchtol;
+logicRight = V(:,1)>=xBCLevels(3)-searchtol & V(:,1)<=xBCLevels(4)+searchtol;
+
+% Top loading patches
+bcPrescribeList = find(abs(V(:,2)-yMax)<searchtol & (logicLeft | logicRight));
+
+% Bottom support patches
+bcFixList = find(abs(V(:,2)-yMin)<searchtol & (logicLeft | logicRight));
+
+% Reference node on the bottom-left support patch
+bcFixLeft = find(abs(V(:,2)-yMin)<searchtol & logicLeft);
+
+xMid = mean(xBCLevels(1:2));
+zMid = mean([min(V(:,3)),max(V(:,3))]);
+
+[~,indPin] = min((V(bcFixLeft,1)-xMid).^2 + (V(bcFixLeft,3)-zMid).^2);
+
+bcPinList = bcFixLeft(indPin);
 
 %%
 
@@ -309,8 +330,11 @@ hold on;
 
 gpatch(F,V,'w','none',0.5);
 
-hl(1)=plotV(V(bcFixList,:),'r.','MarkerSize',markerSize);
-hl(2)=plotV(V(bcPrescribeList,:),'g.','MarkerSize',markerSize);
+hl(1)=plotV(V(bcPrescribeList,:),'r.','MarkerSize',markerSize);
+hl(2)=plotV(V(bcFixList,:),'g.','MarkerSize',markerSize);
+hl(3)=plotV(V(bcPinList,:),'b.','MarkerSize',markerSize);
+
+legend(hl,{'Top loading patches','Bottom support patches','Reference node'},'Location','best');
 
 axisGeom(gca,fontSize);
 camlight headlight;
@@ -343,57 +367,58 @@ angles_deg = [0 90];  % Loop from 0 to 90 degrees
 for ia = 1:numel(angles_deg)
     ang = angles_deg(ia);
 
+    %% Define fibre orientation relative to Y-loading
+
     if ang == 0
-        angLabel        = 'Parallel';
+        angLabel = 'Perpendicular';
     elseif ang == 90
-        angLabel        = 'Perpendicular';
+        angLabel = 'Parallel';
     else
         error('Only 0 and 90 degrees are supported.');
     end
 
+    %% Local material coordinate system
 
-    % Define fiber direction by rotating vector [1 0 0] around z-axis
-    R = euler2DCM([0,0,-ang*pi/180]);
-
-    e1 = (R*[1 0 0]')';
-    e2 = (R*[0 1 0]')';
+    e1 = [cosd(ang), sind(ang), 0];
+    e2 = [-sind(ang), cosd(ang), 0];
 
     e1_dir = repmat(e1,nElem,1);
     e2_dir = repmat(e2,nElem,1);
     e3_dir = cross(e1_dir,e2_dir,2);
 
-    % Plot material directions
-    VE = patchCentre(E, V);  % Make sure VE is defined
+    %% Two symmetric HGO mean fibre families
+
+    a1_dir = cosd(gamma)*e1_dir + sind(gamma)*e2_dir;
+    a2_dir = cosd(gamma)*e1_dir - sind(gamma)*e2_dir;
+
+    assert(all(abs(a1_dir(:,3)) < 1e-10),'Fibre family 1 is outside the XY plane.');
+    assert(all(abs(a2_dir(:,3)) < 1e-10),'Fibre family 2 is outside the XY plane.');
+
+    %% Visualise both HGO mean fibre families
+
+    VE = patchCentre(E,V);
+
+    zFront = max(VE(:,3));
+    indFront = find(abs(VE(:,3)-zFront) < 1e-6);
+    indPlot = indFront(1:5:end);
 
     cFigure; hold on;
-    title(sprintf('Fiber direction = %d°', ang), 'FontSize', 20);
-    gpatch(F, V, 'kw', 'none', 0.25);
-    quiverVec(VE, e1_dir, 1, 'r');
-    quiverVec(VE, e2_dir, 0.5, 'g');
-    quiverVec(VE, e3_dir, 0.5, 'b');
-    axisGeom(gca, fontSize);
-    camlight headlight;
-    drawnow;
 
-    %%
-    % Visualizing material directions
+    title(sprintf('HGO fibre families | %s',angLabel),'FontSize',fontSize);
 
-    [VE]=patchCentre(E,V);
+    gpatch(F,V,'kw','none',0.15);
 
-    hf=cFigure; hold on;
-    title(sprintf('Material directions  |  Fiber Direction = %s', angLabel), 'FontSize', fontSize);
+    h1 = quiverVec(VE(indPlot,:),a1_dir(indPlot,:),1,'r');
+    h2 = quiverVec(VE(indPlot,:),a2_dir(indPlot,:),1,'b');
 
-    gpatch(F,V,'kw','none',0.25);
-    hf(1)=quiverVec(VE,e1_dir,1,'r');
-    hf(2)=quiverVec(VE,e2_dir,0.5,'g');
-    hf(3)=quiverVec(VE,e3_dir,0.5,'b');
-    legend(hf,{'e1-direction','e2-direction','e3-direction'});
+    legend([h1 h2],{'Fibre family +\gamma','Fibre family -\gamma'},'Location','best');
+
+    xlabel('X');
+    ylabel('Y');
+    zlabel('Z');
+
     axisGeom(gca,fontSize);
-    camlight headlight;
-
-
-    legend(hf,{'e1-direction (fiber)','e2-direction','e3-direction'});
-    axisGeom(gca,fontSize);
+    view(2);
     camlight headlight;
     drawnow;
 
@@ -514,44 +539,41 @@ for ia = 1:numel(angles_deg)
     end
     %% Boundary conditions retained from the FIRST code
 
-    % Right side: keep z fixed, allow y contraction
-    febio_spec.Boundary.bc{1}.ATTR.name = 'zero_displacement_z_right';
-    febio_spec.Boundary.bc{1}.ATTR.type = 'zero displacement';
+    % Boundary conditions
 
+    % Top loading patches: fix Z, allow X contraction
+    febio_spec.Boundary.bc{1}.ATTR.name = 'zero_displacement_z_top';
+    febio_spec.Boundary.bc{1}.ATTR.type = 'zero displacement';
     febio_spec.Boundary.bc{1}.ATTR.node_set = nodeSetName1;
 
     febio_spec.Boundary.bc{1}.x_dof = 0;
     febio_spec.Boundary.bc{1}.y_dof = 0;
     febio_spec.Boundary.bc{1}.z_dof = 1;
 
-
-    % Left side: fix x and z, allow y contraction
-    febio_spec.Boundary.bc{2}.ATTR.name = 'zero_displacement_xz_left';
+    % Bottom support patches: fix Y and Z, allow X contraction
+    febio_spec.Boundary.bc{2}.ATTR.name = 'zero_displacement_yz_bottom';
     febio_spec.Boundary.bc{2}.ATTR.type = 'zero displacement';
-
     febio_spec.Boundary.bc{2}.ATTR.node_set = nodeSetName2;
 
-    febio_spec.Boundary.bc{2}.x_dof = 1;
-    febio_spec.Boundary.bc{2}.y_dof = 0;
+    febio_spec.Boundary.bc{2}.x_dof = 0;
+    febio_spec.Boundary.bc{2}.y_dof = 1;
     febio_spec.Boundary.bc{2}.z_dof = 1;
 
-
-    % One left-side node: fix y to prevent rigid-body drift
-    febio_spec.Boundary.bc{3}.ATTR.name = 'zero_displacement_y_pin';
+    % Reference node: fix X to prevent rigid-body motion
+    febio_spec.Boundary.bc{3}.ATTR.name = 'zero_displacement_x_pin';
     febio_spec.Boundary.bc{3}.ATTR.type = 'zero displacement';
     febio_spec.Boundary.bc{3}.ATTR.node_set = nodeSetName3;
 
-    febio_spec.Boundary.bc{3}.x_dof = 0;
-    febio_spec.Boundary.bc{3}.y_dof = 1;
+    febio_spec.Boundary.bc{3}.x_dof = 1;
+    febio_spec.Boundary.bc{3}.y_dof = 0;
     febio_spec.Boundary.bc{3}.z_dof = 0;
 
+    %% STEP 1: Y-direction loading
 
-    %% STEP 1: original loading from the FIRST code
-
-    febio_spec.Step.step{1}.Boundary.bc{1}.ATTR.name = 'prescribed_displacement_x_right';
+    febio_spec.Step.step{1}.Boundary.bc{1}.ATTR.name = 'prescribed_displacement_y_top';
     febio_spec.Step.step{1}.Boundary.bc{1}.ATTR.type = 'prescribed displacement';
     febio_spec.Step.step{1}.Boundary.bc{1}.ATTR.node_set = nodeSetName1;
-    febio_spec.Step.step{1}.Boundary.bc{1}.dof = 'x';
+    febio_spec.Step.step{1}.Boundary.bc{1}.dof = 'y';
     febio_spec.Step.step{1}.Boundary.bc{1}.value.ATTR.lc = 1;
     febio_spec.Step.step{1}.Boundary.bc{1}.value.VAL = displacementMagnitude;
     febio_spec.Step.step{1}.Boundary.bc{1}.relative = 0;
@@ -575,11 +597,9 @@ for ia = 1:numel(angles_deg)
     febioLogFileName_disp = [logNamePrefix, '_disp_out.txt'];
     febioLogFileName_stress_prin = [logNamePrefix, '_stress_prin_out.txt'];
     febioLogFileName_force = [logNamePrefix, '_force_out.txt'];
-    febioLogFileName_stress_x = ...
-        [logNamePrefix, '_stress_x_out.txt'];
+    febioLogFileName_stress_y = [logNamePrefix, '_stress_y_out.txt'];
 
-    febioLogFileName_stretch_x = ...
-        [logNamePrefix, '_stretch_x_out.txt'];
+    febioLogFileName_stretch_y = [logNamePrefix, '_stretch_y_out.txt'];
 
     febio_spec.Output.logfile.ATTR.file=febioLogFileName;
     febio_spec.Output.logfile.node_data{1}.ATTR.file=febioLogFileName_disp;
@@ -594,10 +614,8 @@ for ia = 1:numel(angles_deg)
 
     febio_spec.Output.logfile.node_data{2}.ATTR.delim=',';
 
-    % Export reactions from the left x-fixed boundary
-    % This boundary remains constrained during loading
-    febio_spec.Output.logfile.node_data{2}.VAL = ...
-        mrow(bcFixList);
+    % Export reactions from the top loading patches
+    febio_spec.Output.logfile.node_data{2}.VAL = mrow(bcPrescribeList);
 
 
     febio_spec.Output.logfile.element_data{1}.ATTR.file=febioLogFileName_stress_prin;
@@ -610,14 +628,14 @@ for ia = 1:numel(angles_deg)
     febio_spec.Output.logfile.element_data{2}.ATTR.data = 'sed';
     febio_spec.Output.logfile.element_data{2}.ATTR.delim = ',';
 
-    % Axial Cauchy stress in the x-direction
-    febio_spec.Output.logfile.element_data{3}.ATTR.file = febioLogFileName_stress_x;
-    febio_spec.Output.logfile.element_data{3}.ATTR.data = 'sx';
+    % Axial Cauchy stress in the Y-direction
+    febio_spec.Output.logfile.element_data{3}.ATTR.file = febioLogFileName_stress_y;
+    febio_spec.Output.logfile.element_data{3}.ATTR.data = 'sy';
     febio_spec.Output.logfile.element_data{3}.ATTR.delim = ',';
 
-    % Axial stretch in the x-direction
-    febio_spec.Output.logfile.element_data{4}.ATTR.file = febioLogFileName_stretch_x;
-    febio_spec.Output.logfile.element_data{4}.ATTR.data = 'Ux';
+    % Axial stretch tensor component in the Y-direction
+    febio_spec.Output.logfile.element_data{4}.ATTR.file = febioLogFileName_stretch_y;
+    febio_spec.Output.logfile.element_data{4}.ATTR.data = 'Uy';
     febio_spec.Output.logfile.element_data{4}.ATTR.delim = ',';
 
 
@@ -673,12 +691,12 @@ for ia = 1:numel(angles_deg)
         end
 
 
-        if exist(fullfile(savePath,febioLogFileName_stress_x),'file')
-            delete(fullfile(savePath,febioLogFileName_stress_x));
+        if exist(fullfile(savePath,febioLogFileName_stress_y),'file')
+            delete(fullfile(savePath,febioLogFileName_stress_y));
         end
 
-        if exist(fullfile(savePath,febioLogFileName_stretch_x),'file')
-            delete(fullfile(savePath,febioLogFileName_stretch_x));
+        if exist(fullfile(savePath,febioLogFileName_stretch_y),'file')
+            delete(fullfile(savePath,febioLogFileName_stretch_y));
         end
         febFileName = fullfile(savePath, sprintf('%s_ang_%03d.feb', febioFebFileNamePart, ang));
         febioStruct2xml(febio_spec,febFileName);
@@ -695,8 +713,7 @@ for ia = 1:numel(angles_deg)
             error('FEBio failed at %d degrees.',ang);
         end
 
-        fprintf('Export Rx from XPLT as:\n%s\n', ...
-            fullfile(savePath,sprintf('ang_%03d_Rx_xplt.csv',ang)));
+        fprintf('Export Ry from XPLT as:\n%s\n',fullfile(savePath,sprintf('ang_%03d_Ry_xplt.csv',ang)));
 
         continue
 
@@ -729,21 +746,18 @@ for ia = 1:numel(angles_deg)
         E_stress_mat=dataStruct.data;
 
         % Import axial Cauchy stress
-        dataStruct = importFEBio_logfile( ...
-            fullfile(savePath,febioLogFileName_stress_x),0,1);
+        dataStruct = importFEBio_logfile(fullfile(savePath,febioLogFileName_stress_y),0,1);
 
-        E_stress_x_mat = dataStruct.data;
+        E_stress_y_mat = dataStruct.data;
 
-        % Import axial stretch
-        dataStruct = importFEBio_logfile( ...
-            fullfile(savePath,febioLogFileName_stretch_x),0,1);
+        % Import axial stretch tensor component
+        dataStruct = importFEBio_logfile(fullfile(savePath,febioLogFileName_stretch_y),0,1);
 
-        E_stretch_x_mat = dataStruct.data;
+        E_stretch_y_mat = dataStruct.data;
 
         %% Import reaction forces exported from the XPLT file
 
-        forceExportFile = fullfile( ...
-            savePath,sprintf('ang_%03d_Rx_xplt.csv',ang));
+        forceExportFile = fullfile(savePath,sprintf('ang_%03d_Ry_xplt.csv',ang));
 
         if ~isfile(forceExportFile)
             error('Cannot find force file: %s',forceExportFile);
@@ -769,12 +783,11 @@ for ia = 1:numel(angles_deg)
         % Column 1 is time
         timeForceVec = forceExport(:,1);
 
-        % Remaining columns are nodal x-reaction forces
-        Rx_selected_nodes = forceExport(:,2:end);
+        % Remaining columns are nodal Y-reaction forces
+        Ry_selected_nodes = forceExport(:,2:end);
 
         fprintf('Imported time points: %d\n',numel(timeForceVec));
-        fprintf('Imported nodal force curves: %d\n', ...
-            size(Rx_selected_nodes,2));
+        fprintf('Imported nodal force curves: %d\n',size(Ry_selected_nodes,2));
 
 
         % Import strain energy density
@@ -784,13 +797,13 @@ for ia = 1:numel(angles_deg)
 
         %% Calculations transferred from the second code
 
-        % Mean axial stretch
-        stretch_sim = squeeze(mean(E_stretch_x_mat,1));
+        % Mean axial stretch tensor component
+        stretch_sim = squeeze(mean(E_stretch_y_mat,1));
         stretch_sim = stretch_sim(:);
 
         % Mean axial Cauchy stress
-        stress_x_sim = squeeze(mean(E_stress_x_mat,1));
-        stress_x_sim = stress_x_sim(:);
+        stress_y_sim = squeeze(mean(E_stress_y_mat,1));
+        stress_y_sim = stress_y_sim(:);
 
         % Hydrostatic pressure calculated from principal stresses
         pressure_sim = squeeze( ...
@@ -800,54 +813,47 @@ for ia = 1:numel(angles_deg)
 
         %% Sum the XPLT nodal reactions over the selected grip
 
-        Fx_signed = sum(Rx_selected_nodes,2,'omitnan');
+        Fy_signed = sum(Ry_selected_nodes,2,'omitnan');
 
         % Find the end of loading, approximately time = 1
         [~,iPeak] = min(abs(timeForceVec(:)-1));
 
         % Display tensile force as positive
-        if Fx_signed(iPeak) < 0
-            Fx_total = -Fx_signed;
+        if Fy_signed(iPeak) < 0
+            Fy_total = -Fy_signed;
         else
-            Fx_total = Fx_signed;
+            Fy_total = Fy_signed;
         end
 
-        fprintf('Peak total force: %.6g N\n',max(Fx_total));
-        fprintf('Final loading force: %.6g N\n',Fx_total(end));
+        fprintf('Peak total force: %.6g N\n',max(Fy_total));
+        fprintf('Final loading force: %.6g N\n',Fy_total(end));
 
 
         %% Axial stress-stretch curve
 
         cFigure; hold on;
 
-        plot(stretch_sim,stress_x_sim, ...
-            'r-','LineWidth',3);
+        plot(stretch_sim,stress_y_sim,'r-','LineWidth',3);
 
-        title(sprintf( ...
-            'Axial stress-stretch | %s',angLabel), ...
-            'FontSize',fontSize);
+        title(sprintf('Axial stress-stretch | %s',angLabel),'FontSize',fontSize);
 
-        xlabel('\lambda_x','FontSize',fontSize);
-        ylabel('\sigma_{xx} [MPa]','FontSize',fontSize);
+        xlabel('Mean U_{yy}','FontSize',fontSize);
+        ylabel('\sigma_{yy} [MPa]','FontSize',fontSize);
 
         grid on;
         box on;
         axis square;
         set(gca,'FontSize',fontSize);
 
-
         %% Pressure-stretch curve
 
         cFigure; hold on;
 
-        plot(stretch_sim,pressure_sim, ...
-            'r-','LineWidth',3);
+        plot(stretch_sim,pressure_sim,'r-','LineWidth',3);
 
-        title(sprintf( ...
-            'Pressure-stretch | %s',angLabel), ...
-            'FontSize',fontSize);
+        title(sprintf('Pressure-stretch | %s',angLabel),'FontSize',fontSize);
 
-        xlabel('\lambda_x','FontSize',fontSize);
+        xlabel('Mean U_{yy}','FontSize',fontSize);
         ylabel('Pressure [MPa]','FontSize',fontSize);
 
         grid on;
@@ -860,50 +866,59 @@ for ia = 1:numel(angles_deg)
 
         cFigure; hold on;
 
-        plot(timeForceVec(:),Fx_total, ...
-            'b-','LineWidth',3);
+        plot(timeForceVec(:),Fy_total,'b-','LineWidth',3);
 
-        title(sprintf( ...
-            'Reaction force history | %s',angLabel), ...
-            'FontSize',fontSize);
+        title(sprintf('Reaction force history | %s',angLabel),'FontSize',fontSize);
 
         xlabel('Time','FontSize',fontSize);
-        ylabel('F_x [N]','FontSize',fontSize);
+        ylabel('F_y [N]','FontSize',fontSize);
 
         grid on;
         box on;
         axis square;
         set(gca,'FontSize',fontSize);
 
-        % Stretch and force history
-        w0 = max(V(:,1)) - min(V(:,1));   % loading direction
-        h0 = max(V(:,2)) - min(V(:,2));
+        %% Global stretch and force history
+
+        w0 = max(V(:,1)) - min(V(:,1)); % Transverse
+        h0 = max(V(:,2)) - min(V(:,2)); % Axial
         A0 = w0*h0;
 
+        L0 = mean(V(bcPrescribeList,2)) - mean(V(bcFixList,2));
+
+        assert(L0 > 0,'Invalid initial grip separation.');
+
         nSteps = size(V_DEF,3);
+
         lambda_x_vec = zeros(nSteps,1);
         lambda_y_vec = zeros(nSteps,1);
-        J_vec        = zeros(nSteps,1);
-        Fx_vec       = zeros(nSteps,1);
+        lambda_axial_vec = zeros(nSteps,1);
+        J_vec = zeros(nSteps,1);
 
         for i = 1:nSteps
+
             V_temp = V_DEF(:,:,i);
 
             w = max(V_temp(:,1)) - min(V_temp(:,1));
             h = max(V_temp(:,2)) - min(V_temp(:,2));
-            A = w*h;
 
             lambda_x_vec(i) = w/w0;
             lambda_y_vec(i) = h/h0;
-            J_vec(i) = A/A0;
 
-            % Fx_vec(i) = sum(N_force_mat(:,1,i)); % x-direction loading
+            L = mean(V_temp(bcPrescribeList,2)) - mean(V_temp(bcFixList,2));
+
+            lambda_axial_vec(i) = L/L0;
+
+            J_vec(i) = (w*h)/A0;
+
         end
 
-        % Match total force values to the displacement-output times
-        Fx_vec = interp1( ...
-            timeForceVec(:),Fx_total,timeVec(:), ...
-            'linear','extrap');
+        % Match total Y-reaction force to displacement-output times
+        Fy_vec = interp1(timeForceVec(:),Fy_total(:),timeVec(:),'linear',NaN);
+
+        assert(all(isfinite(Fy_vec)),'Reaction force and displacement times do not match.');
+
+        fprintf('Final axial stretch: %.6f\n',lambda_axial_vec(end));
 
         % Elastic strain energy history
         nSteps = size(E_energy_mat,3);
@@ -928,11 +943,10 @@ for ia = 1:numel(angles_deg)
 
         cFigure; hold on;
 
-        plot(lambda_x_vec,Fx_vec,'b-','LineWidth',3);
+        plot(lambda_axial_vec,Fy_vec,'b-','LineWidth',3);
 
-        xlabel('\lambda_x');
-        ylabel('Reaction force F_x [N]');
-
+        xlabel('\lambda_y');
+        ylabel('Reaction force F_y [N]');
         title(sprintf('Loading response | %s',angLabel));
 
         grid on;
@@ -979,37 +993,35 @@ for ia = 1:numel(angles_deg)
         end
 
         cFigure; hold on;
-        plot(lambda_x_vec,p90_vec,'r-o','LineWidth',3,'MarkerFaceColor','r');
-        xlabel('\lambda_x');
-        ylabel('p90 stress');
+        plot(lambda_axial_vec,p90_vec,'r-o','LineWidth',3,'MarkerFaceColor','r');
+        xlabel('\lambda_y');
+        ylabel('p90 von Mises stress [MPa]');
         title(sprintf('p90 stress vs stretch | %s',angLabel));
         axis square; grid on; box on;
         %% ADDED PLOTS
 
-        % Poisson ratio
-        nu_true = nan(size(lambda_x_vec));
+        % Effective logarithmic Poisson ratio
 
-        validNu = abs(log(lambda_x_vec)) > 1e-10;
+        nu_true = nan(size(lambda_axial_vec));
 
-        nu_true(validNu) = ...
-            -log(lambda_y_vec(validNu)) ./ ...
-            log(lambda_x_vec(validNu));
+        validNu = lambda_axial_vec > 0 & lambda_x_vec > 0 & abs(log(lambda_axial_vec)) > 1e-10;
+
+        nu_true(validNu) = -log(lambda_x_vec(validNu)) ./ log(lambda_axial_vec(validNu));
 
         cFigure; hold on;
-        plot(lambda_x_vec,nu_true,'b-','LineWidth',5);
-        xlabel('\lambda_x');
+        plot(lambda_axial_vec,nu_true,'b-','LineWidth',5);
+        xlabel('\lambda_y');
         ylabel('\nu_{true}');
-        title(sprintf('Poisson ratio vs stretch | %s',angLabel));
+        title(sprintf('Effective logarithmic Poisson ratio vs stretch | %s',angLabel));
         axis square; grid on; box on;
 
-        % Area ratio
+        % Bounding-box area ratio
         cFigure; hold on;
-        plot(lambda_x_vec,J_vec,'k-','LineWidth',5);
-        xlabel('\lambda_x');
-        ylabel('J');
-        title(sprintf('Area ratio vs stretch | %s',angLabel));
+        plot(lambda_axial_vec,J_vec,'k-','LineWidth',5);
+        xlabel('\lambda_y');
+        ylabel('A_{bbox}/A_{bbox,0}');
+        title(sprintf('Bounding-box area ratio vs stretch | %s',angLabel));
         axis square; grid on; box on;
-
 
         % p90 stress animation
         hf = cFigure;
@@ -1046,17 +1058,18 @@ for ia = 1:numel(angles_deg)
 
         anim8(hf,animStruct);
 
-        % x-displacement animation
-        hf = cFigure;
-        title(sprintf('x-displacement animation | %s',angLabel));
+        % Y-displacement animation
 
-        CV = abs(N_disp_mat(:,1,end));
+        hf = cFigure;
+        title(sprintf('Y-displacement animation | %s',angLabel));
+
+        CV = abs(N_disp_mat(:,2,end));
         hp = gpatch(F,V_DEF(:,:,end),CV,'none',1,lineWidth1);
         hp.FaceColor = 'interp';
 
         axisGeom(gca,fontSize);
         colormap(cMap); colorbar;
-        caxis([0 max(abs(N_disp_mat(:,1,:)),[],'all')]);
+        caxis([0 max(abs(N_disp_mat(:,2,:)),[],'all')]);
         axis(axisLim(V_DEF));
         camlight headlight;
 
@@ -1064,11 +1077,13 @@ for ia = 1:numel(angles_deg)
         animStruct.Time = timeVec;
 
         for qt = 1:size(N_disp_mat,3)
-            CV = abs(N_disp_mat(:,1,qt));
+
+            CV = abs(N_disp_mat(:,2,qt));
 
             animStruct.Handles{qt} = hp;
             animStruct.Props{qt} = {'Vertices','CData'};
             animStruct.Set{qt} = {V_DEF(:,:,qt),CV};
+
         end
 
         anim8(hf,animStruct);
@@ -1125,18 +1140,13 @@ for ia = 1:numel(angles_deg)
 
         %% Axial Cauchy-stress animation
 
-        CV = faceToVertexMeasure( ...
-            E,V,E_stress_x_mat(:,:,end));
+        CV = faceToVertexMeasure(E,V,E_stress_y_mat(:,:,end));
 
         hf = cFigure;
 
-        title(sprintf( ...
-            '\\sigma_{xx} animation | %s',angLabel), ...
-            'FontSize',fontSize);
+        title(sprintf('\\sigma_{yy} animation | %s',angLabel),'FontSize',fontSize);
 
-        hp = gpatch( ...
-            F,V_DEF(:,:,end),CV, ...
-            'none',1,lineWidth1);
+        hp = gpatch(F,V_DEF(:,:,end),CV,'none',1,lineWidth1);
 
         hp.FaceColor = 'interp';
 
@@ -1144,8 +1154,8 @@ for ia = 1:numel(angles_deg)
         colormap(cMap);
         colorbar;
 
-        cMin = min(E_stress_x_mat(:),[],'omitnan');
-        cMax = max(E_stress_x_mat(:),[],'omitnan');
+        cMin = min(E_stress_y_mat(:),[],'omitnan');
+        cMax = max(E_stress_y_mat(:),[],'omitnan');
 
         if ~isfinite(cMin)
             cMin = 0;
@@ -1164,13 +1174,12 @@ for ia = 1:numel(angles_deg)
 
         for qt = 1:size(N_disp_mat,3)
 
-            CV = faceToVertexMeasure( ...
-                E,V,E_stress_x_mat(:,:,qt));
+            CV = faceToVertexMeasure(E,V,E_stress_y_mat(:,:,qt));
 
             animStruct.Handles{qt} = hp;
             animStruct.Props{qt} = {'Vertices','CData'};
-            animStruct.Set{qt} = ...
-                {V_DEF(:,:,qt),CV};
+            animStruct.Set{qt} = {V_DEF(:,:,qt),CV};
+
         end
 
         anim8(hf,animStruct);
@@ -1210,10 +1219,10 @@ for ia = 1:numel(angles_deg)
         end
         anim8(hf,animStruct); %Initiate animation feature
 
-        results(ia).lambda      = lambda_x_vec;
-        results(ia).force       = Fx_vec;
+        results(ia).lambda = lambda_axial_vec;
+        results(ia).force = Fy_vec;
         results(ia).energy_mean = energy_total_vec;
-        results(ia).energy_sum  = energy_total_sum;
+        results(ia).energy_sum = energy_total_sum;
 
         results(ia).p90 = p90_vec;
         results(ia).maxVM = maxVM_vec;
@@ -1222,6 +1231,12 @@ for ia = 1:numel(angles_deg)
         results(ia).time = timeVec;
         results(ia).angle = ang;
         results(ia).direction = angLabel;
+
+        results(ia).lambda_axial = lambda_axial_vec;
+        results(ia).lambda_transverse = lambda_x_vec;
+        results(ia).lambda_y_bbox = lambda_y_vec;
+        results(ia).fibre_family_1 = a1_dir(1,:);
+        results(ia).fibre_family_2 = a2_dir(1,:);
 
         save(fullfile(savePath, ...
             sprintf('%s_processed_results.mat',geometryTag)), ...
@@ -1240,31 +1255,17 @@ if runFEBio
     return
 end
 
-plotComparison(results, 'force', ...
-    'Reaction Force F_x', ...
-    'Force vs Axial Stretch (Perpendicular vs Parallel)');
+plotComparison(results,'force','Reaction force F_y [N]','Force vs Axial Stretch (Perpendicular vs Parallel)');
 
-plotComparison(results, 'energy_sum', ...
-    'Total Strain Energy', ...
-    'Energy vs Axial Stretch (Perpendicular vs Parallel)');
+plotComparison(results,'energy_sum','Total Strain Energy [N mm]','Energy vs Axial Stretch (Perpendicular vs Parallel)');
 
+plotComparison(results,'p90','p90 von Mises stress [MPa]','p90 Stress vs Axial Stretch');
 
-plotComparison(results,'p90', ...
-    'p90 von Mises stress [MPa]', ...
-    'p90 Stress vs Axial Stretch');
+plotComparison(results,'J','A_{bbox}/A_{bbox,0}','Bounding-box Area Ratio vs Axial Stretch');
 
-plotComparison(results,'J', ...
-    'Area Ratio J', ...
-    'Area Ratio vs Axial Stretch');
+plotComparison(results,'nu_true','Effective Logarithmic Poisson Ratio','Poisson Ratio vs Axial Stretch');
 
-plotComparison(results,'nu_true', ...
-    'True Poisson Ratio', ...
-    'Poisson Ratio vs Axial Stretch');
-
-
-plotComparison(results,'maxVM', ...
-    'Maximum von Mises Stress [MPa]', ...
-    'Maximum Stress vs Axial Stretch');
+plotComparison(results,'maxVM','Maximum von Mises Stress [MPa]','Maximum Stress vs Axial Stretch');
 
 
 function plotComparison(results, fieldName, yLabelText, titleText)
@@ -1279,25 +1280,17 @@ lambda2 = results(2).lambda(:);
 data2   = results(2).(fieldName);
 data2   = data2(:);
 
-h1 = plot(lambda1,data1, ...
-    '-','Color',[0.85 0.15 0.15],'LineWidth',5);
+h1 = plot(lambda1,data1,'-','Color',[0.85 0.15 0.15],'LineWidth',5);
 
-h2 = plot(lambda2,data2, ...
-    '-','Color',[0.15 0.35 0.85],'LineWidth',5);
+h2 = plot(lambda2,data2,'-','Color',[0.15 0.35 0.85],'LineWidth',5);
 
-xlabel('\lambda (Axial Stretch)', ...
-    'Interpreter', 'tex', 'FontSize', 20, 'FontWeight', 'bold');
+xlabel('\lambda (Axial Stretch)','Interpreter', 'tex', 'FontSize', 20, 'FontWeight', 'bold');
 
-ylabel(yLabelText, ...
-    'Interpreter', 'tex', 'FontSize', 20, 'FontWeight', 'bold');
+ylabel(yLabelText,'Interpreter', 'tex', 'FontSize', 20, 'FontWeight', 'bold');
 
-title(titleText, ...
-    'Interpreter', 'tex', 'FontSize', 20, 'FontWeight', 'bold');
+title(titleText,'Interpreter', 'tex', 'FontSize', 20, 'FontWeight', 'bold');
 
-legend([h1 h2], ...
-    {'Parallel','Perpendicular'}, ...
-    'FontSize',14, ...
-    'Location','best');
+legend([h1 h2],{results(1).direction,results(2).direction},'FontSize',14,'Location','best');
 
 set(gca, 'FontSize', 16, 'FontWeight', 'bold');
 
