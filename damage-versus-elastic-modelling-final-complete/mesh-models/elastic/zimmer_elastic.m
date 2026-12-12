@@ -1,6 +1,4 @@
-% DEMO_febio_0090_expanding_lattice_01
 
-%%
 clear; close all; clc;
 
 %% Plot settings
